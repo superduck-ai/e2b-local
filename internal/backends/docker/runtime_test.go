@@ -16,6 +16,7 @@ import (
 	"reflect"
 	goruntime "runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	gateway "e2b-local/internal/gateway"
 
 	dockertypes "github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/client"
@@ -30,6 +32,76 @@ import (
 	"github.com/docker/go-connections/nat"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
+
+func TestCreateSandboxLooksUpImageOnce(t *testing.T) {
+	const ref = "registry.example:5000/team/base:dev"
+	const id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const digestRef = "registry.example/team/base@" + id
+	for _, tc := range []struct {
+		name, template, resolved, platform, createImage string
+		lists                                           int32
+	}{
+		{"qualified tag", ref, ref, "", id, 1},
+		{"digest", digestRef, digestRef, "", digestRef, 0},
+		{"template name", "base", ref, "", id, 1},
+		{"short tagged alias", "base:dev", ref, "", id, 1},
+		{"platform override", ref, ref, "linux/amd64", id, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lists, inspections, creates atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch strings.TrimPrefix(req.URL.Path, "/v1.47") {
+				case "/images/json":
+					lists.Add(1)
+					json.NewEncoder(w).Encode([]image.Summary{{ID: id, RepoTags: []string{ref}}})
+				case "/images/" + tc.createImage + "/json":
+					inspections.Add(1)
+					json.NewEncoder(w).Encode(dockertypes.ImageInspect{ID: id, Os: "linux", Architecture: "arm64", Config: &container.Config{
+						Labels:       map[string]string{dockerLocalTemplateStartCmdLabel: "echo warm"},
+						ExposedPorts: nat.PortSet{"8765/tcp": {}},
+					}})
+				case "/containers/create":
+					creates.Add(1)
+					var cfg container.Config
+					if err := json.NewDecoder(req.Body).Decode(&cfg); err != nil {
+						t.Error(err)
+					}
+					if cfg.Image != tc.createImage || cfg.Labels[dockerLocalImageLabel] != tc.resolved {
+						t.Errorf("image %q, image label %q", cfg.Image, cfg.Labels[dockerLocalImageLabel])
+					}
+					if _, ok := cfg.ExposedPorts["8765/tcp"]; !ok || !strings.Contains(strings.Join(cfg.Cmd, " "), "-cmd echo warm") {
+						t.Errorf("unexpected image settings: ports %v, command %v", cfg.ExposedPorts, cfg.Cmd)
+					}
+					http.Error(w, `{"message":"end of create probe"}`, http.StatusBadRequest)
+				default:
+					t.Errorf("unexpected Docker request %s", req.URL.Path)
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
+			cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+			cfg := gateway.DefaultConfig().Docker
+			cfg.Platform = tc.platform
+			cfg.EnvdBinary, err = os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &DockerRuntime{cfg: cfg, client: cli}
+			_, err = r.CreateSandbox(t.Context(), SandboxRuntimeCreateRequest{SandboxID: "test", TemplateID: tc.template})
+			if err == nil || !strings.Contains(err.Error(), "end of create probe") {
+				t.Fatalf("create: %v", err)
+			}
+			if lists.Load() != tc.lists || inspections.Load() != 1 || creates.Load() != 1 {
+				t.Fatalf("got %d lists, %d inspections, %d creates", lists.Load(), inspections.Load(), creates.Load())
+			}
+		})
+	}
+}
 
 func TestDockerRuntimeContainerCommandStartsEnvdDirectly(t *testing.T) {
 	cfg := gateway.DefaultConfig().Docker

@@ -348,6 +348,7 @@ In Docker runtime:
 - Sandboxes created with `autoPause: true` are paused instead of deleted when their timeout expires; an explicit `connect` resumes them and starts a new timeout window. The timeout policy is persisted across gateway restarts. Automatic resume on ordinary SDK or traffic requests is not supported.
 - envd listens on container port `49983`; Docker publishes a separate localhost host port for each sandbox automatically.
 - Templates are resolved from local tagged Docker images, or from a full image reference passed as `templateID`. The image must already exist locally.
+- For sandbox creation, the gateway pins local tags (including `:latest`) to image IDs at startup and reads their metadata by ID. After a retag, the full name and its template aliases keep using the original image until the gateway restarts. Tags added later are pinned on discovery. Keep pinned images available locally.
 - The gateway stores non-sensitive runtime metadata in `e2b.local.*` container labels and restores running/paused sandboxes after process restart.
 - The selected envd binary is mounted at `/usr/local/bin/envd`.
 - With `docker.enable_fuse: true`, the gateway injects `/dev/fuse` and `SYS_ADMIN`; the template image must still install `fuse3`, `libfuse2`, or the specific FUSE program.
@@ -433,6 +434,7 @@ Notes:
 - Template images must already be pulled with Apple Container. Lifecycle-only smoke tests can use small images such as Alpine, but E2B SDK command execution needs an image with `/bin/bash`; `debian:bookworm-slim` works.
 - envd is copied from `applecontainer.envd_binary` unless the selected template sets `prebaked_envd_path`.
 - envd is exposed with an explicit published localhost port because Apple Container does not allocate `hostPort: 0`; the runtime retries with a fresh port when Apple Container reports a port conflict.
+- Creation and resume are locked per container ID across gateway processes. Different sandboxes can start concurrently; XPC requests can also wait for replies concurrently. Closing the client waits for active requests.
 - `pause` maps to Apple Container stop, and `resume` bootstraps the existing container and reuses the persisted published port.
 - Volumes use Apple Container named volumes and are mounted with the requested `VolumeMounts` during sandbox creation.
 

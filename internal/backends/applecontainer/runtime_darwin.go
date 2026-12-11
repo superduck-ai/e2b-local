@@ -4,6 +4,7 @@ package applecontainer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -142,7 +143,7 @@ func (r *AppleContainerRuntime) CreateSandbox(ctx context.Context, req gateway.S
 	}
 	req.OnTimeout = onTimeout
 
-	releaseOperationLock, err := acquireAppleContainerOperationLock(ctx)
+	releaseOperationLock, err := acquireAppleContainerOperationLock(ctx, appleSandboxContainerID(r.cfg, req.SandboxID))
 	if err != nil {
 		return gateway.SandboxRuntimeInfo{}, fmt.Errorf("acquire apple container operation lock: %w", err)
 	}
@@ -365,6 +366,12 @@ func (r *AppleContainerRuntime) ResumeSandbox(ctx context.Context, info gateway.
 		return info, nil
 	}
 
+	releaseOperationLock, err := acquireAppleContainerOperationLock(ctx, containerID)
+	if err != nil {
+		return gateway.SandboxRuntimeInfo{}, fmt.Errorf("acquire apple container operation lock: %w", err)
+	}
+	defer releaseOperationLock()
+
 	snapshot, err := r.containerSnapshot(ctx, containerID)
 	if err != nil {
 		return gateway.SandboxRuntimeInfo{}, err
@@ -390,11 +397,6 @@ func (r *AppleContainerRuntime) ResumeSandbox(ctx context.Context, info gateway.
 
 	template := r.templateForSnapshot(snapshot)
 	envVars := stringMapFromLabel(snapshot.Configuration.Labels[appleLocalSandboxEnvVarsLabel])
-	releaseOperationLock, err := acquireAppleContainerOperationLock(ctx)
-	if err != nil {
-		return gateway.SandboxRuntimeInfo{}, fmt.Errorf("acquire apple container operation lock: %w", err)
-	}
-	defer releaseOperationLock()
 
 	if err := r.client.ContainerBootstrap(ctx, containerID); err != nil {
 		return gateway.SandboxRuntimeInfo{}, fmt.Errorf("bootstrap apple container %s: %w", containerID, err)
@@ -744,13 +746,18 @@ func (r *AppleContainerRuntime) withAppleTransientNotFoundRetry(ctx context.Cont
 	return lastErr
 }
 
-func acquireAppleContainerOperationLock(ctx context.Context) (func(), error) {
-	lockPath := filepath.Join(os.TempDir(), "e2b-applecontainer-operation.lock")
+func acquireAppleContainerOperationLock(ctx context.Context, containerID string) (func(), error) {
+	key := sha256.Sum256([]byte(containerID))
+	lockPath := filepath.Join(os.TempDir(), fmt.Sprintf("e2b-applecontainer-operation-%x.lock", key))
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			_ = lockFile.Close()
+			return nil, err
+		}
 		err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			return func() {

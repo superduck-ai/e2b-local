@@ -89,7 +89,7 @@ type XPCClient struct {
 	apiConn   xpcBridgeConn
 	imageConn xpcBridgeConn
 
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	closed     bool
 	kernelData []byte
 }
@@ -437,13 +437,13 @@ func (c *XPCClient) DefaultNetworkAttachment(ctx context.Context, containerID st
 }
 
 func (c *XPCClient) defaultKernelData(ctx context.Context) ([]byte, error) {
-	c.mu.Lock()
+	c.mu.RLock()
 	if len(c.kernelData) > 0 {
 		data := append([]byte(nil), c.kernelData...)
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return data, nil
 	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	platformData, err := json.Marshal(defaultSystemPlatform())
 	if err != nil {
@@ -499,18 +499,17 @@ func (c *XPCClient) send(ctx context.Context, service xpcService, msg xpcBridgeM
 	errBuf := make([]C.char, 4096)
 	var reply xpcBridgeMsg
 
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("apple container XPC client is closed")
+	var rc C.int
+	err := c.useConnection(service, func(conn xpcBridgeConn) {
+		if ctx.Err() != nil {
+			rc = -1
+			return
+		}
+		rc = C.xpc_bridge_send(conn, msg, C.uint64_t(timeoutMS), &reply, &errBuf[0], C.size_t(len(errBuf)))
+	})
+	if err != nil {
+		return nil, err
 	}
-	conn, serviceName := c.connectionLocked(service)
-	if conn == nil {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("apple container XPC %s connection is closed", serviceName)
-	}
-	rc := C.xpc_bridge_send(conn, msg, C.uint64_t(timeoutMS), &reply, &errBuf[0], C.size_t(len(errBuf)))
-	c.mu.Unlock()
 
 	if rc != 0 {
 		if err := ctx.Err(); err != nil {
@@ -526,6 +525,20 @@ func (c *XPCClient) send(ctx context.Context, service xpcService, msg xpcBridgeM
 		return nil, err
 	}
 	return reply, nil
+}
+
+func (c *XPCClient) useConnection(service xpcService, call func(xpcBridgeConn)) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return fmt.Errorf("apple container XPC client is closed")
+	}
+	conn, serviceName := c.connectionLocked(service)
+	if conn == nil {
+		return fmt.Errorf("apple container XPC %s connection is closed", serviceName)
+	}
+	call(conn)
+	return nil
 }
 
 func (c *XPCClient) connectionLocked(service xpcService) (xpcBridgeConn, string) {

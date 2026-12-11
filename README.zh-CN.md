@@ -300,6 +300,7 @@ Docker runtime 下：
 - 使用 `autoPause: true` 创建的 sandbox 在 timeout 到期后会暂停而不是删除；后续显式 `connect` 会恢复 sandbox 并开始新的 timeout 窗口。timeout 策略会在 gateway 重启后保留；普通 SDK 请求或流量触发的自动恢复暂不支持。
 - envd 在容器内固定监听 `49983`；Docker 会自动为每个 sandbox 分配独立的 localhost host port。
 - Template 会从本机已有 tag 的 Docker images 解析，也可以在 `templateID` 中直接传完整 image reference；对应镜像必须已经存在本机。
+- 对于沙箱创建，网关在启动时将本地 tag（包括 `:latest`）固定到镜像 ID，并按 ID 预读元数据。同一进程内重新打 tag 后，完整名称和模板别名仍使用原镜像；重启网关后采用新版本。启动后新增的 tag 会在首次发现时固定。固定期间请保留原镜像。
 - gateway 会把非敏感 runtime metadata 写入 `e2b.local.*` container label，进程重启后可恢复 running/paused sandbox。
 - 自动选择或显式配置的 envd binary 会挂载为容器内 `/usr/local/bin/envd`。
 - 配置 `docker.enable_fuse: true` 时，gateway 会向 sandbox 注入 `/dev/fuse` 和 `SYS_ADMIN`；镜像仍需自行安装 `fuse3`、`libfuse2` 或具体 FUSE 程序。
@@ -385,6 +386,7 @@ container image pull --platform linux/arm64 docker.io/library/debian:bookworm-sl
 - Template image 必须先通过 Apple Container 拉到本机。只测试生命周期时可以用 Alpine 这类小镜像；E2B SDK command execution 需要镜像内有 `/bin/bash`，`debian:bookworm-slim` 已验证可用。
 - 除非选中 template 设置了 `prebaked_envd_path`，backend 会从 `applecontainer.envd_binary` 复制 envd。
 - envd 使用显式 localhost published port，因为 Apple Container 不支持 `hostPort: 0` 自动分配；如果 Apple Container 返回端口冲突，backend 会换端口重试。
+- 创建与恢复按 container ID 跨 gateway 进程互斥；不同 sandbox 可以并发启动，XPC 请求也可以并发等待回复。关闭客户端会等待在途请求结束。
 - `pause` 映射为 Apple Container stop；`resume` 会 bootstrap 既有 container，并复用已持久化的 published port。
 - Volume 使用 Apple Container named volume，并在创建 sandbox 时按请求挂载。
 

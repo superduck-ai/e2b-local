@@ -102,6 +102,11 @@ type DockerRuntime struct {
 	volumeMountMu sync.RWMutex
 	// 首次建卷需串行化目录创建与元数据发布，避免并发调用观察到半完成状态。
 	volumeCreateMu sync.Mutex
+	sandboxPinsMu  sync.RWMutex
+	sandboxPins    map[string]sandboxImagePin
+	discoverPinsMu sync.Mutex
+	imageInspectMu sync.Mutex
+	imageInspects  map[string]*cachedImageInspect
 }
 
 func init() {
@@ -167,11 +172,32 @@ func NewDockerRuntime(cfg DockerRuntimeConfig, logger *log.Logger) (*DockerRunti
 		logger = log.New(io.Discard, "", 0)
 	}
 
-	return &DockerRuntime{
+	r := &DockerRuntime{
 		cfg:    cfg,
 		client: cli,
 		logger: logger,
-	}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := r.discoverSandboxImages(ctx); err != nil {
+		_ = cli.Close()
+		return nil, err
+	}
+	// Prime metadata by immutable ID before the gateway accepts requests.
+	ids := make(map[string]struct{})
+	for _, pin := range r.sandboxPins {
+		ids[pin.id] = struct{}{}
+	}
+	for id := range ids {
+		if ctx.Err() != nil {
+			r.logger.Printf("docker startup image metadata warmup stopped: %v", ctx.Err())
+			break
+		}
+		if _, err := r.cachedImageInspect(ctx, id, id); err != nil {
+			r.logger.Printf("docker startup image inspect failed image_id=%s error=%v", id, err)
+		}
+	}
+	return r, nil
 }
 
 // dockerHostSupportsLocalBindMounts 只接受本地 socket 或回环网络端点。
@@ -216,16 +242,14 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 		return SandboxRuntimeInfo{}, fmt.Errorf("templateID is required")
 	}
 
-	imageRef, err := r.resolveTemplateImage(ctx, templateID)
+	lookupStarted := time.Now()
+	pin, inspect, err := r.resolveSandboxImage(ctx, templateID)
 	if err != nil {
 		return SandboxRuntimeInfo{}, err
 	}
 
-	imagePlatform, err := r.imagePlatform(ctx, imageRef)
-	if err != nil {
-		return SandboxRuntimeInfo{}, err
-	}
-	selectedPlatform := r.selectedPlatform(imagePlatform)
+	lookupTime := time.Since(lookupStarted)
+	selectedPlatform := r.selectedPlatform(dockerImagePlatform(inspect))
 	envdBinary, err := r.envdBinaryForPlatform(selectedPlatform)
 	if err != nil {
 		return SandboxRuntimeInfo{}, err
@@ -233,11 +257,13 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 	if err := validateHostFile(envdBinary); err != nil {
 		return SandboxRuntimeInfo{}, err
 	}
-	imageLabels := r.imageLabels(ctx, imageRef)
-	publishedPorts, err := r.publishedContainerPorts(ctx, imageRef)
-	if err != nil {
-		return SandboxRuntimeInfo{}, err
+	var imageLabels map[string]string
+	ports := append([]int(nil), r.cfg.PublishedPorts...)
+	if inspect.Config != nil {
+		imageLabels = inspect.Config.Labels
+		ports = append(ports, dockerTCPPortsFromSet(inspect.Config.ExposedPorts)...)
 	}
+	publishedPorts := normalizeDockerPublishedPorts(ports)
 
 	envdPort := dockerEnvdNatPort()
 	exposedPorts := dockerExposedPorts(envdPort, publishedPorts)
@@ -255,16 +281,17 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 	labelReq.VolumeMounts = volumeMounts
 	sandboxCapabilities, fuseDevices := dockerSandboxPermissions(r.cfg.EnableFUSE)
 
+	createStarted := time.Now()
 	resp, err := r.client.ContainerCreate(
 		ctx,
 		&container.Config{
-			Image:        imageRef,
+			Image:        pin.createRef,
 			User:         "root",
 			Env:          envVars(req.EnvVars),
 			Entrypoint:   []string{dockerEnvdPath},
 			Cmd:          r.containerCommand(imageLabels[dockerLocalTemplateStartCmdLabel]),
 			ExposedPorts: exposedPorts,
-			Labels:       dockerSandboxLabels(labelReq, templateID, imageRef),
+			Labels:       dockerSandboxLabels(labelReq, templateID, pin.name),
 		},
 		&container.HostConfig{
 			Init:         &initEnabled,
@@ -280,6 +307,7 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 		containerName,
 	)
 	r.volumeMountMu.RUnlock()
+	createTime := time.Since(createStarted)
 	if err != nil {
 		return SandboxRuntimeInfo{}, fmt.Errorf("create docker container: %w", err)
 	}
@@ -291,17 +319,20 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 		VolumeMounts:  volumeMounts,
 	}
 
+	startStarted := time.Now()
 	if err := r.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		_ = r.removeContainer(context.Background(), resp.ID)
 		return SandboxRuntimeInfo{}, fmt.Errorf("start docker container: %w", err)
 	}
 
+	started := time.Now()
 	info, err = r.inspectRuntimeInfo(ctx, info)
 	if err != nil {
 		_ = r.removeContainer(context.Background(), resp.ID)
 		return SandboxRuntimeInfo{}, err
 	}
 
+	inspected := time.Now()
 	if err := r.waitHealthy(ctx, info.EnvdURL); err != nil {
 		logs := r.containerLogs(context.Background(), resp.ID)
 		_ = r.removeContainer(context.Background(), resp.ID)
@@ -311,6 +342,7 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 		return SandboxRuntimeInfo{}, err
 	}
 
+	healthy := time.Now()
 	if err := r.waitReadyCommand(ctx, resp.ID, imageLabels[dockerLocalTemplateReadyCmdLabel]); err != nil {
 		logs := r.containerLogs(context.Background(), resp.ID)
 		_ = r.removeContainer(context.Background(), resp.ID)
@@ -320,11 +352,13 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 		return SandboxRuntimeInfo{}, err
 	}
 
-	r.logger.Printf("docker sandbox started sandbox_id=%s container_id=%s container_name=%s envd_url=%s",
+	r.logger.Printf("docker sandbox started sandbox_id=%s container_id=%s container_name=%s envd_url=%s image_lookup_ms=%d create_ms=%d start_ms=%d inspect_ms=%d health_ms=%d ready_cmd_ms=%d",
 		req.SandboxID,
 		info.ContainerID,
 		info.ContainerName,
 		info.EnvdURL,
+		lookupTime.Milliseconds(), createTime.Milliseconds(), started.Sub(startStarted).Milliseconds(),
+		inspected.Sub(started).Milliseconds(), healthy.Sub(inspected).Milliseconds(), time.Since(healthy).Milliseconds(),
 	)
 
 	return info, nil
@@ -366,11 +400,12 @@ func (r *DockerRuntime) DeleteSandbox(ctx context.Context, info SandboxRuntimeIn
 		return nil
 	}
 
+	started := time.Now()
 	if err := r.removeContainer(ctx, info.ContainerID); err != nil {
 		return err
 	}
 
-	r.logger.Printf("docker sandbox removed container_id=%s container_name=%s", info.ContainerID, info.ContainerName)
+	r.logger.Printf("docker sandbox removed container_id=%s container_name=%s remove_ms=%d", info.ContainerID, info.ContainerName, time.Since(started).Milliseconds())
 	return nil
 }
 
@@ -861,27 +896,24 @@ func validateHostFile(envdBinary string) error {
 	return nil
 }
 
-func (r *DockerRuntime) resolveTemplateImage(ctx context.Context, templateID string) (string, error) {
-	imageRefs, err := r.templateImageRefs(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	if imageRef, ok := imageRefs[templateID]; ok {
-		return imageRef, nil
-	}
-
-	if isDockerImageReference(templateID) {
-		if _, _, err := r.client.ImageInspectWithRaw(ctx, templateID); err != nil {
-			if errdefs.IsNotFound(err) {
-				return "", fmt.Errorf("docker image %q is not available locally; pull or build it before creating a sandbox", templateID)
-			}
-			return "", fmt.Errorf("inspect docker image %q: %w", templateID, err)
+func (r *DockerRuntime) resolveTemplateImage(ctx context.Context, templateID string) (string, dockertypes.ImageInspect, error) {
+	imageRef := templateID
+	// A bare name:tag may be the short alias of a namespaced image.
+	explicitRef := isDockerImageReference(templateID)
+	if !explicitRef || (!strings.Contains(templateID, "/") && !strings.Contains(templateID, "@")) {
+		refs, err := r.templateImageRefs(ctx)
+		if err != nil {
+			return "", dockertypes.ImageInspect{}, err
 		}
-		return templateID, nil
+		if ref, ok := refs[templateID]; ok {
+			imageRef = ref
+		} else if !explicitRef {
+			return "", dockertypes.ImageInspect{}, fmt.Errorf("templateID must be a listed docker template or locally available docker image reference with tag or digest")
+		}
 	}
 
-	return "", fmt.Errorf("templateID must be a listed docker template or locally available docker image reference with tag or digest")
+	inspect, err := r.inspectLocalImage(ctx, imageRef)
+	return imageRef, inspect, err
 }
 
 func (r *DockerRuntime) templateImageRefs(ctx context.Context) (map[string]string, error) {
@@ -890,6 +922,10 @@ func (r *DockerRuntime) templateImageRefs(ctx context.Context) (map[string]strin
 		return nil, err
 	}
 
+	return dockerTemplateAliases(templatesByID), nil
+}
+
+func dockerTemplateAliases(templatesByID map[string]SandboxRuntimeTemplate) map[string]string {
 	imageRefs := make(map[string]string, len(templatesByID)*2)
 	for _, template := range templatesByID {
 		if template.ImageRef == "" {
@@ -900,7 +936,7 @@ func (r *DockerRuntime) templateImageRefs(ctx context.Context) (map[string]strin
 		imageRefs[shortDockerImageName(template.ImageRef)] = template.ImageRef
 	}
 
-	return imageRefs, nil
+	return imageRefs
 }
 
 func (r *DockerRuntime) listDockerTemplates(ctx context.Context) (map[string]SandboxRuntimeTemplate, error) {
@@ -909,6 +945,10 @@ func (r *DockerRuntime) listDockerTemplates(ctx context.Context) (map[string]San
 		return nil, fmt.Errorf("list docker images: %w", err)
 	}
 
+	return dockerTemplatesFromImages(images), nil
+}
+
+func dockerTemplatesFromImages(images []image.Summary) map[string]SandboxRuntimeTemplate {
 	refsByImageRef := make(map[string]dockerImageRefSummary)
 	for _, img := range images {
 		if img.Labels[dockerLocalSnapshotLabel] == "true" {
@@ -949,7 +989,7 @@ func (r *DockerRuntime) listDockerTemplates(ctx context.Context) (map[string]San
 		templatesByID[templateID] = templateFromDockerImage(templateID, ref.imageRef, ref.image)
 	}
 
-	return templatesByID, nil
+	return templatesByID
 }
 
 func isDockerImageReference(ref string) bool {
@@ -1039,7 +1079,7 @@ func (r *DockerRuntime) dockerfileFromTemplateBuildStart(ctx context.Context, re
 		return "", gatewayError(http.StatusBadRequest, "cannot specify both fromImage and fromTemplate")
 	}
 	if fromTemplate != "" {
-		imageRef, err := r.resolveTemplateImage(ctx, fromTemplate)
+		imageRef, _, err := r.resolveTemplateImage(ctx, fromTemplate)
 		if err != nil {
 			return "", gatewayError(http.StatusBadRequest, "base template %s not found: %s", fromTemplate, err.Error())
 		}
@@ -1659,14 +1699,6 @@ func dockerLabelInt(value string, fallback int) int {
 	return parsed
 }
 
-func (r *DockerRuntime) imagePlatform(ctx context.Context, imageRef string) (ocispec.Platform, error) {
-	inspect, _, err := r.client.ImageInspectWithRaw(ctx, imageRef)
-	if err != nil {
-		return ocispec.Platform{}, fmt.Errorf("inspect docker image platform: %w", err)
-	}
-	return dockerImagePlatform(inspect), nil
-}
-
 func dockerImagePlatform(inspect dockertypes.ImageInspect) ocispec.Platform {
 	return ocispec.Platform{
 		OS:           strings.TrimSpace(inspect.Os),
@@ -1755,36 +1787,6 @@ func bundledDockerEnvdBinaryPath(relPath string) string {
 	}
 
 	return relPath
-}
-
-func (r *DockerRuntime) imageLabels(ctx context.Context, imageRef string) map[string]string {
-	inspect, _, err := r.client.ImageInspectWithRaw(ctx, imageRef)
-	if err != nil {
-		r.logger.Printf("docker image label inspect failed image_ref=%s error=%v", imageRef, err)
-		return map[string]string{}
-	}
-	if inspect.Config == nil || inspect.Config.Labels == nil {
-		return map[string]string{}
-	}
-
-	labels := make(map[string]string, len(inspect.Config.Labels))
-	for key, value := range inspect.Config.Labels {
-		labels[key] = value
-	}
-	return labels
-}
-
-func (r *DockerRuntime) publishedContainerPorts(ctx context.Context, imageRef string) ([]int, error) {
-	inspect, _, err := r.client.ImageInspectWithRaw(ctx, imageRef)
-	if err != nil {
-		return nil, fmt.Errorf("inspect docker image exposed ports: %w", err)
-	}
-
-	ports := append([]int(nil), r.cfg.PublishedPorts...)
-	if inspect.Config != nil {
-		ports = append(ports, dockerTCPPortsFromSet(inspect.Config.ExposedPorts)...)
-	}
-	return normalizeDockerPublishedPorts(ports), nil
 }
 
 func normalizeDockerPublishedPorts(ports []int) []int {
@@ -2062,7 +2064,7 @@ func (r *DockerRuntime) waitHealthy(ctx context.Context, envdURL string) error {
 			return fmt.Errorf("envd did not become healthy at %s within %ds", healthURL, r.cfg.HealthTimeoutSeconds)
 		}
 
-		timer := time.NewTimer(time.Second)
+		timer := time.NewTimer(50 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

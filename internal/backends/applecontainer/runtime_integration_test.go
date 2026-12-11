@@ -178,6 +178,52 @@ func TestAppleContainerRuntimeVolumeMountCreateAndRestore(t *testing.T) {
 	volumeDeleted = true
 }
 
+func TestAppleContainerRuntimeConcurrentCreate(t *testing.T) {
+	cfg := appleContainerIntegrationConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	t.Cleanup(cancel)
+	runtime := appleContainerIntegrationRuntime(t, cfg, ctx)
+	type result struct {
+		info     gateway.SandboxRuntimeInfo
+		duration time.Duration
+		err      error
+	}
+	const count = 3
+	results := make(chan result, count)
+	startedAt := time.Now()
+	for index := range count {
+		go func() {
+			startedAt := time.Now()
+			info, err := runtime.CreateSandbox(ctx, gateway.SandboxRuntimeCreateRequest{
+				SandboxID:  fmt.Sprintf("concurrent-%d", index),
+				TemplateID: appleContainerIntegrationTemplateID(),
+			})
+			results <- result{info: info, duration: time.Since(startedAt), err: err}
+		}()
+	}
+	ports := map[string]bool{}
+	for range count {
+		created := <-results
+		if created.err != nil {
+			t.Errorf("concurrent creation: %v", created.err)
+			continue
+		}
+		t.Cleanup(func() {
+			cleanupCtx, cleanupCancel := appleContainerIntegrationCleanupContext()
+			defer cleanupCancel()
+			if err := runtime.DeleteSandbox(cleanupCtx, created.info); err != nil {
+				t.Errorf("cleanup %s: %v", created.info.ContainerID, err)
+			}
+		})
+		if created.info.HostPort == "" || ports[created.info.HostPort] {
+			t.Errorf("missing or duplicate published port: %q", created.info.HostPort)
+		}
+		ports[created.info.HostPort] = true
+		t.Logf("sandbox=%s duration=%s", created.info.SandboxID, created.duration)
+	}
+	t.Logf("concurrent creations=%d total_duration=%s", count, time.Since(startedAt))
+}
+
 func appleContainerIntegrationCleanupContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 15*time.Second)
 }
