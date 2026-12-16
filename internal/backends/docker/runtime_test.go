@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"reflect"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1568,4 +1570,460 @@ func (r *gatedReader) Read(p []byte) (int, error) {
 	n := copy(p, r.data)
 	r.data = r.data[n:]
 	return n, nil
+}
+
+func TestCreateSandboxCleansUpContainerWhenCanceledDuringCreate(t *testing.T) {
+	const ref = "registry.example:5000/team/base:dev"
+	const imgID = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	releaseCreate := make(chan struct{})
+	createStarted := make(chan struct{})
+	deleted := make(chan string, 2)
+	var createOnce sync.Once
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := strings.TrimPrefix(req.URL.Path, "/v1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && path == "/images/json":
+			_ = json.NewEncoder(w).Encode([]image.Summary{{ID: imgID, RepoTags: []string{ref}}})
+		case req.Method == http.MethodGet && path == "/images/"+imgID+"/json":
+			_ = json.NewEncoder(w).Encode(dockertypes.ImageInspect{
+				ID: imgID, Os: "linux", Architecture: "arm64",
+				Config: &container.Config{
+					Labels:       map[string]string{dockerLocalTemplateStartCmdLabel: "echo warm"},
+					ExposedPorts: nat.PortSet{"8765/tcp": {}},
+				},
+			})
+		case req.Method == http.MethodPost && path == "/containers/create":
+			createOnce.Do(func() { close(createStarted) })
+			<-releaseCreate
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(container.CreateResponse{ID: "leaked-123"})
+		case req.Method == http.MethodDelete && path == "/containers/leaked-123":
+			if req.URL.Query().Get("force") != "1" {
+				t.Errorf("expected force=1 on delete, got %q", req.URL.RawQuery)
+			}
+			deleted <- path
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cfg := gateway.DefaultConfig().Docker
+	cfg.ContainerNamePrefix = "e2b-envd-18c9-"
+	cfg.EnvdBinary, err = os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &DockerRuntime{cfg: cfg, client: cli, logger: log.New(io.Discard, "", 0)}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-createStarted
+		cancel()
+	}()
+
+	_, err = r.CreateSandbox(ctx, SandboxRuntimeCreateRequest{SandboxID: "sbx_cancel_1", TemplateID: ref})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CreateSandbox error = %v, want context.Canceled", err)
+	}
+
+	close(releaseCreate)
+	select {
+	case got := <-deleted:
+		if got != "/containers/leaked-123" {
+			t.Fatalf("deleted path = %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for leaked container cleanup")
+	}
+}
+
+func TestCleanupOrphanedCreatedContainersRespectsPrefixAndAge(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	oldCreated := now.Add(-5 * time.Minute)
+	freshCreated := now.Add(-10 * time.Second)
+
+	var mu sync.Mutex
+	var deletedIDs []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := strings.TrimPrefix(req.URL.Path, "/v1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && path == "/containers/json":
+			_ = json.NewEncoder(w).Encode([]dockertypes.Container{
+				{
+					ID:      "old-matching",
+					Names:   []string{"/e2b-envd-18c9-sbx_old"},
+					Created: oldCreated.Unix(),
+					State:   "created",
+					Labels: map[string]string{
+						dockerLocalManagedLabel:          "true",
+						dockerLocalSandboxIDLabel:        "sbx_old",
+						dockerLocalSandboxCreatedAtLabel: oldCreated.Format(time.RFC3339Nano),
+					},
+				},
+				{
+					ID:      "fresh-matching",
+					Names:   []string{"/e2b-envd-18c9-sbx_fresh"},
+					Created: freshCreated.Unix(),
+					State:   "created",
+					Labels: map[string]string{
+						dockerLocalManagedLabel:          "true",
+						dockerLocalSandboxIDLabel:        "sbx_fresh",
+						dockerLocalSandboxCreatedAtLabel: freshCreated.Format(time.RFC3339Nano),
+					},
+				},
+				{
+					ID:      "old-other-worktree",
+					Names:   []string{"/e2b-envd-other-sbx_other"},
+					Created: oldCreated.Unix(),
+					State:   "created",
+					Labels: map[string]string{
+						dockerLocalManagedLabel:          "true",
+						dockerLocalSandboxIDLabel:        "sbx_other",
+						dockerLocalSandboxCreatedAtLabel: oldCreated.Format(time.RFC3339Nano),
+					},
+				},
+			})
+		case req.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+			if req.URL.Query().Get("force") != "1" {
+				t.Errorf("expected force=1 on delete, got %q", req.URL.RawQuery)
+			}
+			mu.Lock()
+			deletedIDs = append(deletedIDs, strings.TrimPrefix(path, "/containers/"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cfg := gateway.DefaultConfig().Docker
+	cfg.ContainerNamePrefix = "e2b-envd-18c9-"
+	r := &DockerRuntime{cfg: cfg, client: cli, logger: log.New(io.Discard, "", 0)}
+	r.cleanupOrphanedCreatedContainers(t.Context(), now)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(deletedIDs, []string{"old-matching"}) {
+		t.Fatalf("deleted container IDs = %v, want [old-matching]", deletedIDs)
+	}
+}
+
+func TestCreateSandboxUsesEnvdVolumeMount(t *testing.T) {
+	const ref = "registry.example:5000/team/base:dev"
+	const imgID = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := strings.TrimPrefix(req.URL.Path, "/v1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && path == "/images/json":
+			_ = json.NewEncoder(w).Encode([]image.Summary{{ID: imgID, RepoTags: []string{ref}}})
+		case req.Method == http.MethodGet && path == "/images/"+imgID+"/json":
+			_ = json.NewEncoder(w).Encode(dockertypes.ImageInspect{
+				ID: imgID, Os: "linux", Architecture: "arm64",
+				Config: &container.Config{ExposedPorts: nat.PortSet{"8765/tcp": {}}},
+			})
+		case req.Method == http.MethodPost && path == "/containers/create":
+			var body struct {
+				container.Config
+				HostConfig container.HostConfig
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual([]string(body.Entrypoint), []string{"/opt/envd/envd-linux-arm64"}) {
+				t.Errorf("Entrypoint = %v, want [/opt/envd/envd-linux-arm64]", body.Entrypoint)
+			}
+			if len(body.HostConfig.Mounts) != 1 {
+				t.Errorf("Mounts = %+v, want 1 volume mount", body.HostConfig.Mounts)
+			} else {
+				m := body.HostConfig.Mounts[0]
+				if m.Type != mount.TypeVolume || m.Source != "oma-18c9-envdbin" || m.Target != "/opt/envd" || !m.ReadOnly {
+					t.Errorf("envd mount = %+v", m)
+				}
+			}
+			http.Error(w, `{"message":"end of create probe"}`, http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cfg := gateway.DefaultConfig().Docker
+	cfg.EnvdVolume = "oma-18c9-envdbin"
+	cfg.EnvdBinary = "envd-linux-arm64"
+	r := &DockerRuntime{cfg: cfg, client: cli, logger: log.New(io.Discard, "", 0)}
+
+	_, err = r.CreateSandbox(t.Context(), SandboxRuntimeCreateRequest{SandboxID: "sbx_vol", TemplateID: ref})
+	if err == nil || !strings.Contains(err.Error(), "end of create probe") {
+		t.Fatalf("CreateSandbox err = %v", err)
+	}
+}
+
+func TestCreateSandboxIncludesExtraVolumeMounts(t *testing.T) {
+	const ref = "registry.example:5000/team/base:dev"
+	const imgID = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+	var gotMounts []mount.Mount
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := strings.TrimPrefix(req.URL.Path, "/v1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && path == "/images/json":
+			_ = json.NewEncoder(w).Encode([]image.Summary{{ID: imgID, RepoTags: []string{ref}}})
+		case req.Method == http.MethodGet && path == "/images/"+imgID+"/json":
+			_ = json.NewEncoder(w).Encode(dockertypes.ImageInspect{
+				ID: imgID, Os: "linux", Architecture: "arm64",
+				Config: &container.Config{},
+			})
+		case req.Method == http.MethodPost && path == "/containers/create":
+			var body struct {
+				HostConfig container.HostConfig
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			gotMounts = body.HostConfig.Mounts
+			http.Error(w, `{"message":"end of create probe"}`, http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	rw := false
+	cfg := gateway.DefaultConfig().Docker
+	cfg.EnvdVolume = "oma-18c9-envdbin"
+	cfg.EnvdBinary = "envd-linux-arm64"
+	cfg.ExtraMounts = []gateway.DockerExtraMount{
+		{Volume: "oma-18c9-managerbin", Target: "/opt/env-runner-ro"},
+		{Volume: "oma-18c9-cache", Target: "/var/cache/oma/", ReadOnly: &rw},
+	}
+	r := &DockerRuntime{cfg: cfg, client: cli, logger: log.New(io.Discard, "", 0)}
+
+	_, err = r.CreateSandbox(t.Context(), SandboxRuntimeCreateRequest{SandboxID: "sbx_extra", TemplateID: ref})
+	if err == nil || !strings.Contains(err.Error(), "end of create probe") {
+		t.Fatalf("CreateSandbox err = %v", err)
+	}
+
+	want := []mount.Mount{
+		{Type: mount.TypeVolume, Source: "oma-18c9-envdbin", Target: "/opt/envd", ReadOnly: true},
+		{Type: mount.TypeVolume, Source: "oma-18c9-managerbin", Target: "/opt/env-runner-ro", ReadOnly: true},
+		{Type: mount.TypeVolume, Source: "oma-18c9-cache", Target: "/var/cache/oma", ReadOnly: false},
+	}
+	if !reflect.DeepEqual(gotMounts, want) {
+		t.Fatalf("Mounts = %+v, want %+v", gotMounts, want)
+	}
+}
+
+func TestCreateSandboxRespectsMaxConcurrentCreates(t *testing.T) {
+	const ref = "registry.example:5000/team/base:dev"
+	const imgID = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var createCalls atomic.Int32
+	firstEntered := make(chan struct{})
+	var firstOnce sync.Once
+	releaseBlockers := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := strings.TrimPrefix(req.URL.Path, "/v1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && path == "/images/json":
+			_ = json.NewEncoder(w).Encode([]image.Summary{{ID: imgID, RepoTags: []string{ref}}})
+		case req.Method == http.MethodGet && path == "/images/"+imgID+"/json":
+			_ = json.NewEncoder(w).Encode(dockertypes.ImageInspect{
+				ID: imgID, Os: "linux", Architecture: "arm64",
+				Config: &container.Config{},
+			})
+		case req.Method == http.MethodPost && path == "/containers/create":
+			createCalls.Add(1)
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseBlockers
+			time.Sleep(40 * time.Millisecond)
+			inFlight.Add(-1)
+			http.Error(w, `{"message":"probe create done"}`, http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cfg := gateway.DefaultConfig().Docker
+	cfg.EnvdVolume = "oma-18c9-envdbin"
+	cfg.EnvdBinary = "envd-linux-arm64"
+	cfg.MaxConcurrentCreates = 2
+	r := &DockerRuntime{cfg: cfg, client: cli, logger: log.New(io.Discard, "", 0)}
+
+	// Hold both create slots, cancel a queued 3rd caller before releasing.
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = r.CreateSandbox(t.Context(), SandboxRuntimeCreateRequest{
+				SandboxID: fmt.Sprintf("sbx_hold_%d", idx), TemplateID: ref,
+			})
+		}(i)
+	}
+	<-firstEntered
+	for createCalls.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := r.CreateSandbox(cancelCtx, SandboxRuntimeCreateRequest{SandboxID: "sbx_canceled", TemplateID: ref})
+		cancelDone <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued cancel err = %v, want context.Canceled", err)
+	}
+	close(releaseBlockers)
+	wg.Wait()
+
+	if calls := createCalls.Load(); calls != 2 {
+		t.Fatalf("createCalls = %d after canceled queued caller, want 2", calls)
+	}
+
+	// Reset and launch 6 concurrent creates, verifying peak <= 2.
+	inFlight.Store(0)
+	maxInFlight.Store(0)
+	createCalls.Store(0)
+	var batchWG sync.WaitGroup
+	for i := range 6 {
+		batchWG.Add(1)
+		go func(idx int) {
+			defer batchWG.Done()
+			_, err := r.CreateSandbox(t.Context(), SandboxRuntimeCreateRequest{
+				SandboxID: fmt.Sprintf("sbx_batch_%d", idx), TemplateID: ref,
+			})
+			if err == nil || !strings.Contains(err.Error(), "probe create done") {
+				t.Errorf("batch[%d] err = %v", idx, err)
+			}
+		}(i)
+	}
+	batchWG.Wait()
+
+	if peak := maxInFlight.Load(); peak > 2 || peak == 0 {
+		t.Fatalf("maxInFlight creates = %d, want 1..2", peak)
+	}
+	if calls := createCalls.Load(); calls != 6 {
+		t.Fatalf("createCalls = %d, want 6", calls)
+	}
+}
+
+func TestDeleteSandboxRespectsMaxConcurrentDeletes(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var deleteCalls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path := strings.TrimPrefix(req.URL.Path, "/v1.47")
+		if req.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/") {
+			deleteCalls.Add(1)
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			inFlight.Add(-1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		t.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+		http.NotFound(w, req)
+	}))
+	defer server.Close()
+
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithHTTPClient(server.Client()), client.WithVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cfg := gateway.DefaultConfig().Docker
+	cfg.MaxConcurrentDeletes = 2
+	r := &DockerRuntime{cfg: cfg, client: cli, logger: log.New(io.Discard, "", 0)}
+
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if err := r.DeleteSandbox(t.Context(), SandboxRuntimeInfo{
+				ContainerID:   fmt.Sprintf("cid-%d", idx),
+				ContainerName: fmt.Sprintf("name-%d", idx),
+			}); err != nil {
+				t.Errorf("DeleteSandbox[%d] error = %v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if peak := maxInFlight.Load(); peak > 2 || peak == 0 {
+		t.Fatalf("maxInFlight deletes = %d, want 1..2", peak)
+	}
+	if calls := deleteCalls.Load(); calls != 6 {
+		t.Fatalf("deleteCalls = %d, want 6", calls)
+	}
 }

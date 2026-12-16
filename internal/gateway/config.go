@@ -70,15 +70,25 @@ type TemplateBuildConfig struct {
 	MaxConcurrent int `yaml:"max_concurrent"`
 }
 
+type DockerExtraMount struct {
+	Volume   string `yaml:"volume"`
+	Target   string `yaml:"target"`
+	ReadOnly *bool  `yaml:"read_only,omitempty"`
+}
+
 type DockerRuntimeConfig struct {
-	Host                 string `yaml:"host"`
-	Platform             string `yaml:"platform"`
-	ContainerNamePrefix  string `yaml:"container_name_prefix"`
-	EnvdBinary           string `yaml:"envd_binary"`
-	EnableFUSE           bool   `yaml:"enable_fuse"`
-	PublishedPorts       []int  `yaml:"published_ports"`
-	PublishedHostIP      string `yaml:"published_host_ip"`
-	HealthTimeoutSeconds int    `yaml:"health_timeout_seconds"`
+	Host                 string             `yaml:"host"`
+	Platform             string             `yaml:"platform"`
+	ContainerNamePrefix  string             `yaml:"container_name_prefix"`
+	EnvdBinary           string             `yaml:"envd_binary"`
+	EnvdVolume           string             `yaml:"envd_volume"`
+	ExtraMounts          []DockerExtraMount `yaml:"extra_mounts,omitempty"`
+	EnableFUSE           bool               `yaml:"enable_fuse"`
+	PublishedPorts       []int              `yaml:"published_ports"`
+	PublishedHostIP      string             `yaml:"published_host_ip"`
+	HealthTimeoutSeconds int                `yaml:"health_timeout_seconds"`
+	MaxConcurrentCreates int                `yaml:"max_concurrent_creates,omitempty"`
+	MaxConcurrentDeletes int                `yaml:"max_concurrent_deletes,omitempty"`
 	// VolumeHostPath 是 Docker bind mount 与卷内容 API 共享的宿主机数据根目录。
 	VolumeHostPath string `yaml:"volume_host_path"`
 }
@@ -255,7 +265,16 @@ func (c *Config) ResolveLocalPaths(baseDir string) {
 	if c == nil {
 		return
 	}
-	c.Docker.EnvdBinary = resolveLocalPath(baseDir, c.Docker.EnvdBinary)
+	if strings.TrimSpace(c.Docker.EnvdVolume) == "" {
+		c.Docker.EnvdBinary = resolveLocalPath(baseDir, c.Docker.EnvdBinary)
+	} else {
+		c.Docker.EnvdBinary = strings.TrimSpace(c.Docker.EnvdBinary)
+		c.Docker.EnvdVolume = strings.TrimSpace(c.Docker.EnvdVolume)
+	}
+	for i := range c.Docker.ExtraMounts {
+		c.Docker.ExtraMounts[i].Volume = strings.TrimSpace(c.Docker.ExtraMounts[i].Volume)
+		c.Docker.ExtraMounts[i].Target = strings.TrimSpace(c.Docker.ExtraMounts[i].Target)
+	}
 	c.Docker.VolumeHostPath = resolveLocalPath(baseDir, c.Docker.VolumeHostPath)
 	c.Orbstack.EnvdBinary = resolveLocalPath(baseDir, c.Orbstack.EnvdBinary)
 	c.Orbstack.VolumeHostPath = resolveLocalPath(baseDir, c.Orbstack.VolumeHostPath)
@@ -513,12 +532,27 @@ func (c DockerRuntimeConfig) Validate() error {
 		return fmt.Errorf("docker.container_name_prefix is required")
 	}
 
-	if c.EnvdBinary != "" && !filepath.IsAbs(c.EnvdBinary) {
+	envdVolume := strings.TrimSpace(c.EnvdVolume)
+	if envdVolume != "" {
+		if strings.ContainsAny(envdVolume, "/\\") {
+			return fmt.Errorf("docker.envd_volume must be a volume name")
+		}
+		envdBinary := strings.TrimSpace(c.EnvdBinary)
+		if envdBinary != "" && (strings.ContainsAny(envdBinary, "/\\") || envdBinary == "." || envdBinary == "..") {
+			return fmt.Errorf("docker.envd_binary must be a bare filename when docker.envd_volume is set")
+		}
+	} else if c.EnvdBinary != "" && !filepath.IsAbs(c.EnvdBinary) {
 		return fmt.Errorf("docker.envd_binary must be an absolute path")
 	}
 
 	if c.HealthTimeoutSeconds <= 0 {
 		return fmt.Errorf("docker.health_timeout_seconds must be positive")
+	}
+	if c.MaxConcurrentCreates < 0 {
+		return fmt.Errorf("docker.max_concurrent_creates must be non-negative")
+	}
+	if c.MaxConcurrentDeletes < 0 {
+		return fmt.Errorf("docker.max_concurrent_deletes must be non-negative")
 	}
 	if strings.TrimSpace(c.VolumeHostPath) == "" {
 		return fmt.Errorf("docker.volume_host_path is required")
@@ -544,6 +578,34 @@ func (c DockerRuntimeConfig) Validate() error {
 		return fmt.Errorf("docker.host is invalid: %w", err)
 	}
 
+	if err := validateDockerExtraMounts(c.ExtraMounts); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateDockerExtraMounts(mounts []DockerExtraMount) error {
+	seenTargets := make(map[string]struct{}, len(mounts))
+	for _, entry := range mounts {
+		volume := strings.TrimSpace(entry.Volume)
+		if volume == "" || strings.ContainsAny(volume, "/\\") {
+			return fmt.Errorf("docker.extra_mounts volume must be a non-empty volume name without slashes")
+		}
+		target := strings.TrimSpace(entry.Target)
+		if target == "" || !strings.HasPrefix(target, "/") {
+			return fmt.Errorf("docker.extra_mounts target must be an absolute path: %q", entry.Target)
+		}
+		cleaned := path.Clean(target)
+		switch cleaned {
+		case "/", "/usr/bin/envd", "/usr/local/bin/envd", "/opt/envd":
+			return fmt.Errorf("docker.extra_mounts target %q conflicts with reserved path", cleaned)
+		}
+		if _, dup := seenTargets[cleaned]; dup {
+			return fmt.Errorf("docker.extra_mounts duplicate target %q", cleaned)
+		}
+		seenTargets[cleaned] = struct{}{}
+	}
 	return nil
 }
 

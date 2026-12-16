@@ -125,7 +125,12 @@ func (a *App) Shutdown(ctx context.Context) error {
 		return err
 	}
 	if a.builds != nil {
-		return a.builds.shutdown(ctx)
+		if err := a.builds.shutdown(ctx); err != nil {
+			return err
+		}
+	}
+	if closer, ok := a.runtime.(io.Closer); ok {
+		return closer.Close()
 	}
 	return nil
 }

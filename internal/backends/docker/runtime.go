@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -55,6 +56,7 @@ type TemplateBuildFile = gateway.TemplateBuildFile
 type VolumeMount = gateway.VolumeMount
 
 const dockerEnvdPath = "/usr/local/bin/envd"
+const dockerEnvdVolumeTargetDir = "/opt/envd"
 const dockerEnvdPort = 49983
 const dockerEnvdHostIP = "127.0.0.1"
 const dockerPublishedHostIP = "0.0.0.0"
@@ -64,6 +66,10 @@ const dockerPacketCaptureCapability = "NET_RAW"
 const dockerFUSECapability = "SYS_ADMIN"
 const dockerFUSEDevicePath = "/dev/fuse"
 const maxSandboxListLimit = gateway.MaxSandboxListLimit
+const dockerContainerCreateTimeout = 2 * time.Minute
+const dockerCreateCleanupTimeout = 30 * time.Second
+const dockerOrphanCreatedMaxAge = 2 * time.Minute
+const dockerOrphanReaperInterval = 2 * time.Minute
 
 const (
 	dockerLocalManagedLabel               = "e2b.local.managed"
@@ -107,6 +113,33 @@ type DockerRuntime struct {
 	discoverPinsMu sync.Mutex
 	imageInspectMu sync.Mutex
 	imageInspects  map[string]*cachedImageInspect
+	reaperCancel   context.CancelFunc
+	semInitOnce    sync.Once
+	createSem      chan struct{}
+	deleteSem      chan struct{}
+}
+
+func (r *DockerRuntime) initSemaphores() {
+	r.semInitOnce.Do(func() {
+		if r.cfg.MaxConcurrentCreates > 0 {
+			r.createSem = make(chan struct{}, r.cfg.MaxConcurrentCreates)
+		}
+		if r.cfg.MaxConcurrentDeletes > 0 {
+			r.deleteSem = make(chan struct{}, r.cfg.MaxConcurrentDeletes)
+		}
+	})
+}
+
+func acquireSlot(ctx context.Context, sem chan struct{}) (func(), error) {
+	if sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func init() {
@@ -177,6 +210,7 @@ func NewDockerRuntime(cfg DockerRuntimeConfig, logger *log.Logger) (*DockerRunti
 		client: cli,
 		logger: logger,
 	}
+	r.initSemaphores()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if err := r.discoverSandboxImages(ctx); err != nil {
@@ -197,7 +231,20 @@ func NewDockerRuntime(cfg DockerRuntimeConfig, logger *log.Logger) (*DockerRunti
 			r.logger.Printf("docker startup image inspect failed image_id=%s error=%v", id, err)
 		}
 	}
+	reaperCtx, reaperCancel := context.WithCancel(context.Background())
+	r.reaperCancel = reaperCancel
+	go r.runOrphanCreatedReaper(reaperCtx)
 	return r, nil
+}
+
+func (r *DockerRuntime) Close() error {
+	if r.reaperCancel != nil {
+		r.reaperCancel()
+	}
+	if r.client != nil {
+		return r.client.Close()
+	}
+	return nil
 }
 
 // dockerHostSupportsLocalBindMounts 只接受本地 socket 或回环网络端点。
@@ -249,12 +296,17 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 	}
 
 	lookupTime := time.Since(lookupStarted)
-	selectedPlatform := r.selectedPlatform(dockerImagePlatform(inspect))
-	envdBinary, err := r.envdBinaryForPlatform(selectedPlatform)
+	r.initSemaphores()
+	queueStarted := time.Now()
+	releaseCreateSlot, err := acquireSlot(ctx, r.createSem)
 	if err != nil {
-		return SandboxRuntimeInfo{}, err
+		return SandboxRuntimeInfo{}, fmt.Errorf("wait for docker create slot: %w", err)
 	}
-	if err := validateHostFile(envdBinary); err != nil {
+	defer releaseCreateSlot()
+	queueTime := time.Since(queueStarted)
+	selectedPlatform := r.selectedPlatform(dockerImagePlatform(inspect))
+	envdMount, envdEntrypoint, err := r.envdMountAndEntrypoint(selectedPlatform)
+	if err != nil {
 		return SandboxRuntimeInfo{}, err
 	}
 	var imageLabels map[string]string
@@ -268,11 +320,13 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 	envdPort := dockerEnvdNatPort()
 	exposedPorts := dockerExposedPorts(envdPort, publishedPorts)
 	portBindings := dockerPortBindings(envdPort, publishedPorts, r.cfg.PublishedHostIP)
+	if err := ctx.Err(); err != nil {
+		return SandboxRuntimeInfo{}, fmt.Errorf("create docker container: %w", err)
+	}
 	containerName := r.cfg.ContainerNamePrefix + req.SandboxID
 	initEnabled := true
-	// 持有读锁直到 Docker 登记完挂载，避免删除操作在目录解析后、容器创建前移除卷。
 	r.volumeMountMu.RLock()
-	volumeMounts, mounts, err := r.mounts(ctx, req.VolumeMounts, envdBinary)
+	volumeMounts, mounts, err := r.mountsWithEnvd(ctx, req.VolumeMounts, envdMount)
 	if err != nil {
 		r.volumeMountMu.RUnlock()
 		return SandboxRuntimeInfo{}, err
@@ -281,36 +335,66 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 	labelReq.VolumeMounts = volumeMounts
 	sandboxCapabilities, fuseDevices := dockerSandboxPermissions(r.cfg.EnableFUSE)
 
-	createStarted := time.Now()
-	resp, err := r.client.ContainerCreate(
-		ctx,
-		&container.Config{
-			Image:        pin.createRef,
-			User:         "root",
-			Env:          envVars(req.EnvVars),
-			Entrypoint:   []string{dockerEnvdPath},
-			Cmd:          r.containerCommand(imageLabels[dockerLocalTemplateStartCmdLabel]),
-			ExposedPorts: exposedPorts,
-			Labels:       dockerSandboxLabels(labelReq, templateID, pin.name),
-		},
-		&container.HostConfig{
-			Init:         &initEnabled,
-			PortBindings: portBindings,
-			Mounts:       mounts,
-			CapAdd:       sandboxCapabilities,
-			Resources: container.Resources{
-				Devices: fuseDevices,
-			},
-		},
-		&network.NetworkingConfig{},
-		containerCreatePlatform(selectedPlatform),
-		containerName,
-	)
-	r.volumeMountMu.RUnlock()
-	createTime := time.Since(createStarted)
-	if err != nil {
-		return SandboxRuntimeInfo{}, fmt.Errorf("create docker container: %w", err)
+	type containerCreateResult struct {
+		resp container.CreateResponse
+		err  error
 	}
+	createCtx, cancelCreate := context.WithTimeout(context.WithoutCancel(ctx), dockerContainerCreateTimeout)
+	createDone := make(chan containerCreateResult, 1)
+	createStarted := time.Now()
+	go func() {
+		defer r.volumeMountMu.RUnlock()
+		defer cancelCreate()
+		createResp, createErr := r.client.ContainerCreate(
+			createCtx,
+			&container.Config{
+				Image:        pin.createRef,
+				User:         "root",
+				Env:          envVars(req.EnvVars),
+				Entrypoint:   []string{envdEntrypoint},
+				Cmd:          r.containerCommand(imageLabels[dockerLocalTemplateStartCmdLabel]),
+				ExposedPorts: exposedPorts,
+				Labels:       dockerSandboxLabels(labelReq, templateID, pin.name),
+			},
+			&container.HostConfig{
+				Init:         &initEnabled,
+				PortBindings: portBindings,
+				Mounts:       mounts,
+				CapAdd:       sandboxCapabilities,
+				Resources: container.Resources{
+					Devices: fuseDevices,
+				},
+			},
+			&network.NetworkingConfig{},
+			containerCreatePlatform(selectedPlatform),
+			containerName,
+		)
+		createDone <- containerCreateResult{resp: createResp, err: createErr}
+	}()
+
+	var resp container.CreateResponse
+	select {
+	case <-ctx.Done():
+		go func() {
+			res := <-createDone
+			if res.err == nil || res.resp.ID != "" {
+				r.cleanupFailedCreateContainer(res.resp.ID, containerName)
+			} else if res.err != nil {
+				r.cleanupFailedCreateContainer("", containerName)
+			}
+		}()
+		return SandboxRuntimeInfo{}, fmt.Errorf("create docker container: %w", ctx.Err())
+	case res := <-createDone:
+		if res.err != nil {
+			return SandboxRuntimeInfo{}, fmt.Errorf("create docker container: %w", res.err)
+		}
+		if ctx.Err() != nil {
+			r.cleanupFailedCreateContainer(res.resp.ID, containerName)
+			return SandboxRuntimeInfo{}, fmt.Errorf("create docker container: %w", ctx.Err())
+		}
+		resp = res.resp
+	}
+	createTime := time.Since(createStarted)
 
 	info := SandboxRuntimeInfo{
 		SandboxID:     req.SandboxID,
@@ -321,21 +405,21 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 
 	startStarted := time.Now()
 	if err := r.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = r.removeContainer(context.Background(), resp.ID)
+		r.cleanupFailedCreateContainer(resp.ID, containerName)
 		return SandboxRuntimeInfo{}, fmt.Errorf("start docker container: %w", err)
 	}
 
 	started := time.Now()
 	info, err = r.inspectRuntimeInfo(ctx, info)
 	if err != nil {
-		_ = r.removeContainer(context.Background(), resp.ID)
+		r.cleanupFailedCreateContainer(resp.ID, containerName)
 		return SandboxRuntimeInfo{}, err
 	}
 
 	inspected := time.Now()
 	if err := r.waitHealthy(ctx, info.EnvdURL); err != nil {
 		logs := r.containerLogs(context.Background(), resp.ID)
-		_ = r.removeContainer(context.Background(), resp.ID)
+		r.cleanupFailedCreateContainer(resp.ID, containerName)
 		if logs != "" {
 			return SandboxRuntimeInfo{}, fmt.Errorf("%w; container logs:\n%s", err, logs)
 		}
@@ -345,19 +429,19 @@ func (r *DockerRuntime) CreateSandbox(ctx context.Context, req SandboxRuntimeCre
 	healthy := time.Now()
 	if err := r.waitReadyCommand(ctx, resp.ID, imageLabels[dockerLocalTemplateReadyCmdLabel]); err != nil {
 		logs := r.containerLogs(context.Background(), resp.ID)
-		_ = r.removeContainer(context.Background(), resp.ID)
+		r.cleanupFailedCreateContainer(resp.ID, containerName)
 		if logs != "" {
 			return SandboxRuntimeInfo{}, fmt.Errorf("%w; container logs:\n%s", err, logs)
 		}
 		return SandboxRuntimeInfo{}, err
 	}
 
-	r.logger.Printf("docker sandbox started sandbox_id=%s container_id=%s container_name=%s envd_url=%s image_lookup_ms=%d create_ms=%d start_ms=%d inspect_ms=%d health_ms=%d ready_cmd_ms=%d",
+	r.logger.Printf("docker sandbox started sandbox_id=%s container_id=%s container_name=%s envd_url=%s image_lookup_ms=%d queue_ms=%d create_ms=%d start_ms=%d inspect_ms=%d health_ms=%d ready_cmd_ms=%d",
 		req.SandboxID,
 		info.ContainerID,
 		info.ContainerName,
 		info.EnvdURL,
-		lookupTime.Milliseconds(), createTime.Milliseconds(), started.Sub(startStarted).Milliseconds(),
+		lookupTime.Milliseconds(), queueTime.Milliseconds(), createTime.Milliseconds(), started.Sub(startStarted).Milliseconds(),
 		inspected.Sub(started).Milliseconds(), healthy.Sub(inspected).Milliseconds(), time.Since(healthy).Milliseconds(),
 	)
 
@@ -400,12 +484,21 @@ func (r *DockerRuntime) DeleteSandbox(ctx context.Context, info SandboxRuntimeIn
 		return nil
 	}
 
+	r.initSemaphores()
+	queueStarted := time.Now()
+	releaseDeleteSlot, err := acquireSlot(ctx, r.deleteSem)
+	if err != nil {
+		return fmt.Errorf("wait for docker delete slot: %w", err)
+	}
+	defer releaseDeleteSlot()
+	queueTime := time.Since(queueStarted)
+
 	started := time.Now()
 	if err := r.removeContainer(ctx, info.ContainerID); err != nil {
 		return err
 	}
 
-	r.logger.Printf("docker sandbox removed container_id=%s container_name=%s remove_ms=%d", info.ContainerID, info.ContainerName, time.Since(started).Milliseconds())
+	r.logger.Printf("docker sandbox removed container_id=%s container_name=%s queue_ms=%d remove_ms=%d", info.ContainerID, info.ContainerName, queueTime.Milliseconds(), time.Since(started).Milliseconds())
 	return nil
 }
 
@@ -512,6 +605,7 @@ func (r *DockerRuntime) RestoreSandboxes(ctx context.Context) ([]SandboxRecord, 
 	sort.Slice(records, func(i, j int) bool {
 		return records[i].CreatedAt.Before(records[j].CreatedAt)
 	})
+	r.cleanupOrphanedCreatedContainers(ctx, now)
 	return records, nil
 }
 
@@ -1707,6 +1801,53 @@ func dockerImagePlatform(inspect dockertypes.ImageInspect) ocispec.Platform {
 	}
 }
 
+func (r *DockerRuntime) envdMountAndEntrypoint(platform ocispec.Platform) (mount.Mount, string, error) {
+	if volumeName := strings.TrimSpace(r.cfg.EnvdVolume); volumeName != "" {
+		filename, err := r.envdVolumeBinaryName(platform)
+		if err != nil {
+			return mount.Mount{}, "", err
+		}
+		return mount.Mount{
+			Type:     mount.TypeVolume,
+			Source:   volumeName,
+			Target:   dockerEnvdVolumeTargetDir,
+			ReadOnly: true,
+		}, path.Join(dockerEnvdVolumeTargetDir, filename), nil
+	}
+	envdBinary, err := r.envdBinaryForPlatform(platform)
+	if err != nil {
+		return mount.Mount{}, "", err
+	}
+	if err := validateHostFile(envdBinary); err != nil {
+		return mount.Mount{}, "", err
+	}
+	return mount.Mount{
+		Type:     mount.TypeBind,
+		Source:   envdBinary,
+		Target:   dockerEnvdPath,
+		ReadOnly: true,
+	}, dockerEnvdPath, nil
+}
+
+func (r *DockerRuntime) envdVolumeBinaryName(platform ocispec.Platform) (string, error) {
+	if override := strings.TrimSpace(r.cfg.EnvdBinary); override != "" {
+		return override, nil
+	}
+	if platform.OS != "" && platform.OS != "linux" {
+		return "", fmt.Errorf("docker image OS %q is not supported; envd binaries are Linux-only", platform.OS)
+	}
+	switch normalizeImageArchitecture(platform.Architecture) {
+	case "amd64":
+		return path.Base(dockerEnvdBinaryAMD64), nil
+	case "arm64":
+		return path.Base(dockerEnvdBinaryARM64), nil
+	case "":
+		return "", fmt.Errorf("docker image architecture is unknown; set docker.envd_binary explicitly")
+	default:
+		return "", fmt.Errorf("docker image architecture %q is not supported; set docker.envd_binary explicitly", platform.Architecture)
+	}
+}
+
 func (r *DockerRuntime) envdBinaryForPlatform(platform ocispec.Platform) (string, error) {
 	if override := strings.TrimSpace(r.cfg.EnvdBinary); override != "" {
 		return override, nil
@@ -1877,13 +2018,27 @@ func dockerReadyCommand(readyCmd string) []string {
 }
 
 func (r *DockerRuntime) mounts(ctx context.Context, volumeMounts []VolumeMount, envdBinary string) ([]VolumeMount, []mount.Mount, error) {
-	mounts := []mount.Mount{
-		{
-			Type:     mount.TypeBind,
-			Source:   envdBinary,
-			Target:   dockerEnvdPath,
-			ReadOnly: true,
-		},
+	return r.mountsWithEnvd(ctx, volumeMounts, mount.Mount{
+		Type:     mount.TypeBind,
+		Source:   envdBinary,
+		Target:   dockerEnvdPath,
+		ReadOnly: true,
+	})
+}
+
+func (r *DockerRuntime) mountsWithEnvd(ctx context.Context, volumeMounts []VolumeMount, envdMount mount.Mount) ([]VolumeMount, []mount.Mount, error) {
+	mounts := []mount.Mount{envdMount}
+	for _, extra := range r.cfg.ExtraMounts {
+		readOnly := true
+		if extra.ReadOnly != nil {
+			readOnly = *extra.ReadOnly
+		}
+		mounts = append(mounts, mount.Mount{
+			Type:     mount.TypeVolume,
+			Source:   strings.TrimSpace(extra.Volume),
+			Target:   path.Clean(strings.TrimSpace(extra.Target)),
+			ReadOnly: readOnly,
+		})
 	}
 
 	normalized := normalizeVolumeMounts(volumeMounts)
@@ -2152,6 +2307,84 @@ func (r *DockerRuntime) removeContainer(ctx context.Context, containerID string)
 		return fmt.Errorf("remove docker container: %w", err)
 	}
 	return nil
+}
+
+func (r *DockerRuntime) cleanupFailedCreateContainer(containerID, containerName string) {
+	target := strings.TrimSpace(containerID)
+	if target == "" {
+		target = strings.TrimSpace(containerName)
+	}
+	if target == "" {
+		return
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), dockerCreateCleanupTimeout)
+		lastErr = r.removeContainer(cleanupCtx, target)
+		cancel()
+		if lastErr == nil {
+			return
+		}
+	}
+	if r.logger != nil {
+		r.logger.Printf("docker sandbox create cleanup failed container_id=%s container_name=%s error=%v", containerID, containerName, lastErr)
+	}
+}
+
+func (r *DockerRuntime) runOrphanCreatedReaper(ctx context.Context) {
+	ticker := time.NewTicker(dockerOrphanReaperInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			reapCtx, cancel := context.WithTimeout(ctx, dockerCreateCleanupTimeout)
+			r.cleanupOrphanedCreatedContainers(reapCtx, now.UTC())
+			cancel()
+		}
+	}
+}
+
+func (r *DockerRuntime) cleanupOrphanedCreatedContainers(ctx context.Context, now time.Time) {
+	containers, err := r.client.ContainerList(ctx, container.ListOptions{
+		All: true,
+		Filters: filters.NewArgs(
+			filters.Arg("status", "created"),
+			filters.Arg("label", dockerLocalManagedLabel+"=true"),
+			filters.Arg("label", dockerLocalSandboxIDLabel),
+		),
+	})
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Printf("docker sandbox list orphaned created containers failed error=%v", err)
+		}
+		return
+	}
+	for _, summary := range containers {
+		containerName := firstDockerContainerName(summary.Names)
+		if r.cfg.ContainerNamePrefix != "" && !strings.HasPrefix(containerName, r.cfg.ContainerNamePrefix) {
+			continue
+		}
+		createdAt := dockerTimeLabel(summary.Labels[dockerLocalSandboxCreatedAtLabel], time.Unix(summary.Created, 0).UTC())
+		if createdAt.IsZero() || now.Sub(createdAt) < dockerOrphanCreatedMaxAge {
+			continue
+		}
+		if err := r.removeContainer(ctx, summary.ID); err != nil {
+			if r.logger != nil {
+				r.logger.Printf("docker sandbox orphan created cleanup failed sandbox_id=%s container_id=%s container_name=%s error=%v",
+					summary.Labels[dockerLocalSandboxIDLabel], summary.ID, containerName, err)
+			}
+			continue
+		}
+		if r.logger != nil {
+			r.logger.Printf("docker sandbox removed orphaned created container sandbox_id=%s container_id=%s container_name=%s age_s=%d",
+				summary.Labels[dockerLocalSandboxIDLabel], summary.ID, containerName, int(now.Sub(createdAt).Seconds()))
+		}
+	}
 }
 
 func (r *DockerRuntime) containerLogs(ctx context.Context, containerID string) string {

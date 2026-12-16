@@ -3,6 +3,7 @@ package gateway
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -553,5 +554,197 @@ runtime:
 
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("expected removed e2b runtime type to fail")
+	}
+}
+
+func TestLoadConfigAllowsDockerEnvdVolumeWithoutHostPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantVolume, wantBinary string
+		wantErr                            bool
+	}{
+		{
+			name:       "volume with bare filename",
+			body:       "runtime:\n  type: docker\ndocker:\n  envd_volume: oma-18c9-envdbin\n  envd_binary: envd-linux-arm64\n",
+			wantVolume: "oma-18c9-envdbin",
+			wantBinary: "envd-linux-arm64",
+		},
+		{
+			name:       "volume with empty binary",
+			body:       "runtime:\n  type: docker\ndocker:\n  envd_volume: oma-18c9-envdbin\n",
+			wantVolume: "oma-18c9-envdbin",
+			wantBinary: "",
+		},
+		{
+			name:    "volume rejects binary path",
+			body:    "runtime:\n  type: docker\ndocker:\n  envd_volume: oma-18c9-envdbin\n  envd_binary: /tmp/envd-linux-arm64\n",
+			wantErr: true,
+		},
+		{
+			name:    "volume rejects slash in volume name",
+			body:    "runtime:\n  type: docker\ndocker:\n  envd_volume: /tmp/envdbin\n",
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(p)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig error = %v", err)
+			}
+			if cfg.Docker.EnvdVolume != tc.wantVolume || cfg.Docker.EnvdBinary != tc.wantBinary {
+				t.Fatalf("got volume=%q binary=%q, want (%q, %q)", cfg.Docker.EnvdVolume, cfg.Docker.EnvdBinary, tc.wantVolume, tc.wantBinary)
+			}
+		})
+	}
+}
+
+func TestLoadConfigValidatesDockerExtraMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		body         string
+		wantCount    int
+		wantVolume   string
+		wantTarget   string
+		wantReadOnly *bool
+		wantErr      bool
+	}{
+		{
+			name:       "defaults read_only to nil",
+			body:       "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: oma-18c9-managerbin\n      target: /opt/env-runner-ro\n",
+			wantCount:  1,
+			wantVolume: "oma-18c9-managerbin",
+			wantTarget: "/opt/env-runner-ro",
+		},
+		{
+			name:         "explicit read_only false",
+			body:         "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: cachevol\n      target: /var/cache/tools/\n      read_only: false\n",
+			wantCount:    1,
+			wantVolume:   "cachevol",
+			wantTarget:   "/var/cache/tools/",
+			wantReadOnly: func() *bool { v := false; return &v }(),
+		},
+		{
+			name:    "rejects empty volume",
+			body:    "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: \"\"\n      target: /opt/env-runner-ro\n",
+			wantErr: true,
+		},
+		{
+			name:    "rejects slash in volume",
+			body:    "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: host/path\n      target: /opt/env-runner-ro\n",
+			wantErr: true,
+		},
+		{
+			name:    "rejects relative target",
+			body:    "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: oma-18c9-managerbin\n      target: opt/env-runner-ro\n",
+			wantErr: true,
+		},
+		{
+			name:    "rejects root target",
+			body:    "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: oma-18c9-managerbin\n      target: /\n",
+			wantErr: true,
+		},
+		{
+			name:    "rejects reserved envd target",
+			body:    "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: oma-18c9-managerbin\n      target: /opt/envd\n",
+			wantErr: true,
+		},
+		{
+			name:    "rejects duplicate target",
+			body:    "runtime:\n  type: docker\ndocker:\n  extra_mounts:\n    - volume: vol-a\n      target: /opt/tools\n    - volume: vol-b\n      target: /opt/tools/\n",
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(p)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig error = %v", err)
+			}
+			if len(cfg.Docker.ExtraMounts) != tc.wantCount {
+				t.Fatalf("len(ExtraMounts) = %d, want %d", len(cfg.Docker.ExtraMounts), tc.wantCount)
+			}
+			got := cfg.Docker.ExtraMounts[0]
+			if got.Volume != tc.wantVolume || got.Target != tc.wantTarget {
+				t.Fatalf("got (%q, %q), want (%q, %q)", got.Volume, got.Target, tc.wantVolume, tc.wantTarget)
+			}
+			if tc.wantReadOnly == nil {
+				if got.ReadOnly != nil {
+					t.Fatalf("got ReadOnly=%v, want nil", *got.ReadOnly)
+				}
+			} else if got.ReadOnly == nil || *got.ReadOnly != *tc.wantReadOnly {
+				t.Fatalf("got ReadOnly=%v, want %v", got.ReadOnly, *tc.wantReadOnly)
+			}
+		})
+	}
+}
+
+func TestLoadConfigValidatesDockerConcurrencyLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		body              string
+		wantCreate        int
+		wantDelete        int
+		wantErrSubstring  string
+	}{
+		{
+			name:       "defaults unlimited",
+			body:       "runtime:\n  type: docker\n",
+			wantCreate: 0,
+			wantDelete: 0,
+		},
+		{
+			name:       "positive limits",
+			body:       "runtime:\n  type: docker\ndocker:\n  max_concurrent_creates: 4\n  max_concurrent_deletes: 3\n",
+			wantCreate: 4,
+			wantDelete: 3,
+		},
+		{
+			name:             "rejects negative creates",
+			body:             "runtime:\n  type: docker\ndocker:\n  max_concurrent_creates: -1\n",
+			wantErrSubstring: "max_concurrent_creates",
+		},
+		{
+			name:             "rejects negative deletes",
+			body:             "runtime:\n  type: docker\ndocker:\n  max_concurrent_deletes: -2\n",
+			wantErrSubstring: "max_concurrent_deletes",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(p)
+			if tc.wantErrSubstring != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstring) {
+					t.Fatalf("LoadConfig error = %v, want substring %q", err, tc.wantErrSubstring)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig error = %v", err)
+			}
+			if cfg.Docker.MaxConcurrentCreates != tc.wantCreate || cfg.Docker.MaxConcurrentDeletes != tc.wantDelete {
+				t.Fatalf("got limits (%d, %d), want (%d, %d)", cfg.Docker.MaxConcurrentCreates, cfg.Docker.MaxConcurrentDeletes, tc.wantCreate, tc.wantDelete)
+			}
+		})
 	}
 }
